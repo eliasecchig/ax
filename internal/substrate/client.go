@@ -173,6 +173,16 @@ func (c *Client) EnsureAtespace(ctx context.Context, atespace string) error {
 	_, err := callWithRetry(ctx, func() (*ateapipb.Atespace, error) {
 		return c.control.CreateAtespace(ctx, req)
 	})
+	if err != nil && status.Code(err) == codes.PermissionDenied {
+		getReq := &ateapipb.GetAtespaceRequest{
+			Atespace: &ateapipb.ObjectRef{Name: atespace},
+		}
+		if _, getErr := callWithRetry(ctx, func() (*ateapipb.Atespace, error) {
+			return c.control.GetAtespace(ctx, getReq)
+		}); getErr == nil {
+			return nil
+		}
+	}
 	if err != nil && status.Code(err) != codes.AlreadyExists {
 		return fmt.Errorf("creating atespace %q: %w", atespace, err)
 	}

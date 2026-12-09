@@ -775,3 +775,55 @@ func TestClient_EnsureActorEgressPolicy_RetriesAborted(t *testing.T) {
 		t.Errorf("createPolicyCalls = %d, want 2", mock.createPolicyCalls)
 	}
 }
+
+type atespaceMockClient struct {
+	ateapipb.ControlClient
+	createErr error
+	getErr    error
+	getCalls  int
+}
+
+func (m *atespaceMockClient) CreateAtespace(_ context.Context, req *ateapipb.CreateAtespaceRequest, _ ...grpc.CallOption) (*ateapipb.Atespace, error) {
+	if m.createErr != nil {
+		return nil, m.createErr
+	}
+	return req.GetAtespace(), nil
+}
+
+func (m *atespaceMockClient) GetAtespace(_ context.Context, req *ateapipb.GetAtespaceRequest, _ ...grpc.CallOption) (*ateapipb.Atespace, error) {
+	m.getCalls++
+	if m.getErr != nil {
+		return nil, m.getErr
+	}
+	return &ateapipb.Atespace{Metadata: &ateapipb.ResourceMetadata{Name: req.GetAtespace().GetName()}}, nil
+}
+
+func TestClient_EnsureAtespace_PermissionDeniedFallback(t *testing.T) {
+	t.Run("accepts PermissionDenied when GetAtespace confirms atespace exists", func(t *testing.T) {
+		mock := &atespaceMockClient{
+			createErr: status.Error(codes.PermissionDenied, "caller is not a global owner"),
+		}
+		c := &Client{control: mock}
+		if err := c.EnsureAtespace(t.Context(), "team-space"); err != nil {
+			t.Fatalf("EnsureAtespace = %v, want nil", err)
+		}
+		if mock.getCalls != 1 {
+			t.Errorf("GetAtespace calls = %d, want 1", mock.getCalls)
+		}
+	})
+
+	t.Run("returns original PermissionDenied when GetAtespace fails", func(t *testing.T) {
+		mock := &atespaceMockClient{
+			createErr: status.Error(codes.PermissionDenied, "caller is not a global owner"),
+			getErr:    status.Error(codes.NotFound, "atespace not found"),
+		}
+		c := &Client{control: mock}
+		err := c.EnsureAtespace(t.Context(), "missing-space")
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("status.Code(err) = %v (%v), want PermissionDenied", status.Code(err), err)
+		}
+		if mock.getCalls != 1 {
+			t.Errorf("GetAtespace calls = %d, want 1", mock.getCalls)
+		}
+	})
+}
