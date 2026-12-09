@@ -367,7 +367,7 @@ func applyDocument(ctx context.Context, client v1alpha1.AXClient, doc *yaml.Node
 		}
 		// CreateTask builds a workspace snapshot when the task's profile differs
 		// from its workspace's.
-		createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lifecycleRPCTimeout)
+		createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lifecycleTimeout())
 		defer cancel()
 		res, err := client.CreateTask(createCtx, &v1alpha1.CreateTaskRequest{Task: &task})
 		if err != nil {
@@ -392,7 +392,7 @@ func applyDocument(ctx context.Context, client v1alpha1.AXClient, doc *yaml.Node
 			outcome = "configured"
 		}
 		// CreateWorkspace returns only once the workspace is pre-warmed.
-		createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lifecycleRPCTimeout)
+		createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lifecycleTimeout())
 		defer cancel()
 		res, err := client.CreateWorkspace(createCtx, &v1alpha1.CreateWorkspaceRequest{Workspace: &ws})
 		return head.Kind, res.GetMetadata().GetName(), outcome, err
@@ -908,13 +908,31 @@ func fetchManifest(rawURL string) ([]byte, error) {
 	return data, nil
 }
 
-// lifecycleRPCTimeout bounds suspend/resume RPCs, which wait for Substrate to
-// snapshot or restore the task's sandbox. MicroVM-backed sandboxes can take
-// well over a minute to snapshot/restore, so this is deliberately generous.
-// The server renews its per-task lock lease for as long as the RPC is in
-// flight, so this deadline is not constrained by the lock TTL (see
-// postgres.Store.Lock).
-const lifecycleRPCTimeout = 5 * time.Minute
+// defaultLifecycleRPCTimeout bounds create/suspend/resume RPCs, which wait for
+// Substrate to snapshot or restore the task's sandbox. MicroVM-backed sandboxes
+// can take well over a minute to snapshot/restore, so this is deliberately
+// generous. The server renews its per-task lock lease for as long as the RPC is
+// in flight, so this deadline is not constrained by the lock TTL (see
+// postgres.Store.Lock). Callers may override it via AX_LIFECYCLE_TIMEOUT.
+const defaultLifecycleRPCTimeout = 5 * time.Minute
+
+func lifecycleTimeout() time.Duration {
+	return lifecycleTimeoutFrom(os.Getenv("AX_LIFECYCLE_TIMEOUT"), os.Stderr)
+}
+
+func lifecycleTimeoutFrom(raw string, warn io.Writer) time.Duration {
+	if raw == "" {
+		return defaultLifecycleRPCTimeout
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		if warn != nil {
+			fmt.Fprintf(warn, "warning: ignoring invalid AX_LIFECYCLE_TIMEOUT=%q; using default %s\n", raw, defaultLifecycleRPCTimeout)
+		}
+		return defaultLifecycleRPCTimeout
+	}
+	return d
+}
 
 func runSuspend(serverURL, atespace string, args []string) error {
 	name := ""
@@ -936,7 +954,7 @@ func runSuspend(serverURL, atespace string, args []string) error {
 	}
 	defer conn.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), lifecycleRPCTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout())
 	defer cancel()
 
 	if _, err := client.SuspendTask(ctx, &v1alpha1.SuspendTaskRequest{Atespace: atespace, Name: name}); err != nil {
@@ -967,7 +985,7 @@ func runResume(serverURL, atespace string, args []string) error {
 	}
 	defer conn.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), lifecycleRPCTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout())
 	defer cancel()
 
 	if _, err := client.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Atespace: atespace, Name: name}); err != nil {
