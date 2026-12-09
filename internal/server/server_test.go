@@ -1411,6 +1411,67 @@ func TestServer_CreateTask_FailureLeavesNothing(t *testing.T) {
 	assertNothingLeft()
 }
 
+// Adopting a pre-existing Substrate actor must never delete that actor if
+// SuspendActor or saving the new task fails.
+func TestServer_CreateTask_FailurePreservesAdoptedActor(t *testing.T) {
+	st := &failSaveTaskStore{Store: memory.NewStore()}
+	sub := substratetest.NewServer(t)
+	srv := server.NewServer(st, newTestTaskManager(sub))
+	ctx := context.Background()
+
+	// Seed a pre-existing template and actor on Substrate outside AX.
+	tmpl := &ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "byo-tpl"},
+	}
+	if _, err := sub.Client().EnsureActorTemplate(ctx, tmpl); err != nil {
+		t.Fatalf("EnsureActorTemplate: %v", err)
+	}
+	if _, err := sub.Client().EnsureActor(ctx, "default", "adopted-actor", "default", "byo-tpl"); err != nil {
+		t.Fatalf("EnsureActor: %v", err)
+	}
+
+	create := func(ctx context.Context) error {
+		_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
+			Task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "adopted-actor"},
+				Spec: &v1alpha1.TaskSpec{
+					Profile: &v1alpha1.Profile{
+						AteTemplate: &v1alpha1.ObjectRef{Name: "byo-tpl"},
+					},
+				},
+			},
+		})
+		return err
+	}
+	assertActorPreserved := func() {
+		t.Helper()
+		if _, err := st.GetTask(ctx, "default", "adopted-actor"); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("stored task after failed adopt: got %v, want ErrNotFound", err)
+		}
+		if _, ok := sub.Actor("default", "adopted-actor"); !ok {
+			t.Errorf("pre-existing actor was deleted on failed CreateTask")
+		}
+		if got := sub.DeleteActorCalls(); got != 0 {
+			t.Errorf("DeleteActorCalls = %d, want 0", got)
+		}
+	}
+
+	// 1. SuspendActor fails after adopting the pre-existing actor.
+	sub.SetErrors(substratetest.Errors{SuspendActor: status.Error(codes.Internal, "suspend failed")})
+	if err := create(ctx); status.Code(err) != codes.Internal {
+		t.Fatalf("CreateTask when SuspendActor fails: got %v, want Internal", err)
+	}
+	assertActorPreserved()
+
+	// 2. Saving the task fails after adopting the pre-existing actor.
+	sub.SetErrors(substratetest.Errors{})
+	st.failSave = true
+	if err := create(ctx); status.Code(err) != codes.Internal {
+		t.Fatalf("CreateTask when store fails: got %v, want Internal", err)
+	}
+	assertActorPreserved()
+}
+
 // hookLocker runs beforeRLock, if set, before it takes a shared lock, and
 // fails the lock with the error that returns.
 type hookLocker struct {

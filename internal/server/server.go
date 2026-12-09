@@ -245,9 +245,12 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	}
 
 	// New tasks start suspended.
-	if err := s.taskManager.Create(ctx, task, workspace, gateway); err != nil {
+	created, err := s.taskManager.Create(ctx, task, workspace, gateway)
+	if err != nil {
 		slog.Error("provisioning task on substrate failed", "atespace", atespace, "task", taskName, "error", err)
-		s.deleteFailedCreate(ctx, task)
+		if created {
+			s.deleteFailedCreate(ctx, task)
+		}
 		return nil, substrateError(err, "provisioning task on substrate")
 	}
 	// The task is stored, and so created, only now that its actor exists.
@@ -259,7 +262,9 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 		task.Spec.SessionId = task.Metadata.Uid
 	}
 	if err := s.saveNewTask(ctx, task, workspace, gateway); err != nil {
-		s.deleteFailedCreate(ctx, task)
+		if created {
+			s.deleteFailedCreate(ctx, task)
+		}
 		return nil, err
 	}
 
@@ -433,13 +438,16 @@ func (s *Server) clearStoredTaskState(ctx context.Context, task *v1alpha1.Task) 
 }
 
 // substrateError returns err from Substrate as a gRPC status error prefixed
-// with msg: FailedPrecondition if the task's actor no longer exists,
-// Unavailable if a retry may fix it (substrate.IsTransientError), and Internal
-// otherwise.
+// with msg: FailedPrecondition if the task's actor no longer exists or cannot
+// be safely adopted, Unavailable if a retry may fix it
+// (substrate.IsTransientError), and Internal otherwise.
 func substrateError(err error, msg string) error {
 	code := codes.Internal
+	var grpcStatus interface{ GRPCStatus() *status.Status }
 	switch {
 	case errors.Is(err, controller.ErrActorNotFound):
+		code = codes.FailedPrecondition
+	case errors.As(err, &grpcStatus) && grpcStatus.GRPCStatus().Code() == codes.FailedPrecondition:
 		code = codes.FailedPrecondition
 	case substrate.IsTransientError(err):
 		code = codes.Unavailable

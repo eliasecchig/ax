@@ -137,7 +137,7 @@ func newProbeHTTPClient() *http.Client {
 // what AX stores in the task's status: the resolved template name and resolved
 // argv. The caller sets the state, and the server reads the rest of the status
 // from the actor.
-func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace) error {
+func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, actorCreated *bool) error {
 	if task.Metadata == nil {
 		task.Metadata = &v1alpha1.ObjectMeta{}
 	}
@@ -199,9 +199,12 @@ func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alph
 		}
 	}
 
-	_, err = m.client.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, sourceTag)
+	_, created, err := m.client.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, sourceTag)
 	if err != nil {
 		return fmt.Errorf("ensuring actor: %w", err)
+	}
+	if actorCreated != nil {
+		*actorCreated = created
 	}
 
 	task.Status.AteTemplate = &v1alpha1.ObjectRef{
@@ -244,26 +247,30 @@ func (m *TaskManager) bindGateway(ctx context.Context, task *v1alpha1.Task, gw *
 // task's actor, and then runs bindGateway, so the actor is suspended even when
 // bindGateway fails. A failure to suspend the actor is returned without
 // changing the task's status. Suspend and Resume act on the actor it creates.
-func (m *TaskManager) Create(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, gw *v1alpha1.Gateway) error {
+// The returned created flag is true only when this call created the actor on
+// Substrate (and false when it adopted a pre-existing actor or failed before
+// creating one), so callers only roll back actors they created.
+func (m *TaskManager) Create(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, gw *v1alpha1.Gateway) (bool, error) {
 	var prevStatus *v1alpha1.TaskStatus
 	if task.GetStatus() != nil {
 		prevStatus = proto.Clone(task.Status).(*v1alpha1.TaskStatus)
 	}
-	if err := m.ensureSubstrateResources(ctx, task, ws); err != nil {
-		return err
+	var created bool
+	if err := m.ensureSubstrateResources(ctx, task, ws, &created); err != nil {
+		return false, err
 	}
 	atespace, actorName := task.Metadata.Atespace, task.Metadata.Name
 	slog.Info("suspending actor on Substrate", "actor", actorName)
 	if err := m.client.SuspendActor(ctx, atespace, actorName); err != nil {
 		task.Status = prevStatus
-		return fmt.Errorf("suspending actor: %w", err)
+		return created, fmt.Errorf("suspending actor: %w", err)
 	}
 	if err := m.bindGateway(ctx, task, gw); err != nil {
 		task.Status.AteTemplate = prevStatus.GetAteTemplate()
-		return err
+		return created, err
 	}
 	slog.Info("task successfully created", "name", task.Metadata.Name, "actor", actorName)
-	return nil
+	return created, nil
 }
 
 // ErrActorNotFound reports that a task's actor no longer exists on Substrate.

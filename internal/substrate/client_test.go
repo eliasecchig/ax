@@ -677,9 +677,12 @@ func TestClient_TagsAndEnsureActorFromTag(t *testing.T) {
 		t.Fatalf("ListTags = %+v, %v", tags, err)
 	}
 
-	actor, err := c.EnsureActorFromTag(ctx, "default", "task-1", "default", "ax-demo", "ws-demo-tag")
+	actor, created, err := c.EnsureActorFromTag(ctx, "default", "task-1", "default", "ax-demo", "ws-demo-tag")
 	if err != nil {
 		t.Fatalf("EnsureActorFromTag: %v", err)
+	}
+	if !created {
+		t.Errorf("created = false, want true for newly created actor")
 	}
 	if actor.GetSourceTag().GetName() != "ws-demo-tag" {
 		t.Errorf("source_tag = %+v, want ws-demo-tag", actor.GetSourceTag())
@@ -707,9 +710,12 @@ func TestClient_EnsureActor_DeletingRaces(t *testing.T) {
 			actorRemaining:  0, // GetActor immediately sees NotFound
 			createActorErrs: []error{status.Error(codes.AlreadyExists, "actor deleting"), nil},
 		}}
-		actor, err := c.EnsureActorFromTag(context.Background(), "default", "task-1", "default", "ax-demo", "ws-demo-tag")
+		actor, created, err := c.EnsureActorFromTag(context.Background(), "default", "task-1", "default", "ax-demo", "ws-demo-tag")
 		if err != nil {
 			t.Fatalf("EnsureActorFromTag failed: %v", err)
+		}
+		if !created {
+			t.Errorf("created = false, want true when actor was recreated")
 		}
 		if actor.GetSourceTag().GetName() != "ws-demo-tag" {
 			t.Fatalf("unexpected recreated actor: %+v", actor)
@@ -724,9 +730,99 @@ func TestClient_EnsureActor_DeletingRaces(t *testing.T) {
 				status.Error(codes.FailedPrecondition, "Tag not found"),
 			},
 		}}
-		_, err := c.EnsureActorFromTag(context.Background(), "default", "task-1", "default", "ax-demo", "missing-tag")
+		_, created, err := c.EnsureActorFromTag(context.Background(), "default", "task-1", "default", "ax-demo", "missing-tag")
+		if created {
+			t.Errorf("created = true, want false on error")
+		}
 		if status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("status.Code(err) = %v (%v), want FailedPrecondition", status.Code(err), err)
+		}
+	})
+}
+
+type adoptActorMockClient struct {
+	ateapipb.ControlClient
+	existing    *ateapipb.Actor
+	revertErr   error
+	deleteCalls int
+}
+
+func (m *adoptActorMockClient) CreateActor(_ context.Context, _ *ateapipb.CreateActorRequest, _ ...grpc.CallOption) (*ateapipb.Actor, error) {
+	return nil, status.Error(codes.AlreadyExists, "actor already exists")
+}
+
+func (m *adoptActorMockClient) GetActor(_ context.Context, _ *ateapipb.GetActorRequest, _ ...grpc.CallOption) (*ateapipb.Actor, error) {
+	return m.existing, nil
+}
+
+func (m *adoptActorMockClient) RevertActor(_ context.Context, _ *ateapipb.RevertActorRequest, _ ...grpc.CallOption) (*ateapipb.RevertActorResponse, error) {
+	if m.revertErr != nil {
+		return nil, m.revertErr
+	}
+	return &ateapipb.RevertActorResponse{Actor: m.existing}, nil
+}
+
+func (m *adoptActorMockClient) DeleteActor(_ context.Context, _ *ateapipb.DeleteActorRequest, _ ...grpc.CallOption) (*ateapipb.Actor, error) {
+	m.deleteCalls++
+	return &ateapipb.Actor{}, nil
+}
+
+func TestClient_EnsureActorFromTag_AdoptsExisting(t *testing.T) {
+	t.Run("suspended actor returns created=false", func(t *testing.T) {
+		existing := &ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "task-1"},
+			Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+		}
+		c := &Client{control: &adoptActorMockClient{existing: existing}}
+		actor, created, err := c.EnsureActorFromTag(t.Context(), "default", "task-1", "default", "tpl", "")
+		if err != nil {
+			t.Fatalf("EnsureActorFromTag: %v", err)
+		}
+		if created {
+			t.Errorf("created = true, want false for adopted actor")
+		}
+		if actor != existing {
+			t.Errorf("actor = %v, want %v", actor, existing)
+		}
+	})
+
+	t.Run("crashed actor reverted returns created=false", func(t *testing.T) {
+		existing := &ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "task-1"},
+			Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_CRASHED},
+		}
+		c := &Client{control: &adoptActorMockClient{existing: existing}}
+		_, created, err := c.EnsureActorFromTag(t.Context(), "default", "task-1", "default", "tpl", "")
+		if err != nil {
+			t.Fatalf("EnsureActorFromTag: %v", err)
+		}
+		if created {
+			t.Errorf("created = true, want false for reverted pre-existing actor")
+		}
+	})
+
+	t.Run("crashed actor with failed revert returns FailedPrecondition and never deletes", func(t *testing.T) {
+		existing := &ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "task-1"},
+			Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_CRASHED},
+		}
+		mock := &adoptActorMockClient{
+			existing:  existing,
+			revertErr: status.Error(codes.FailedPrecondition, "no snapshot to revert to"),
+		}
+		c := &Client{control: mock}
+		actor, created, err := c.EnsureActorFromTag(t.Context(), "default", "task-1", "default", "tpl", "")
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("EnsureActorFromTag err = %v (code %v), want FailedPrecondition", err, status.Code(err))
+		}
+		if actor != nil {
+			t.Errorf("actor = %v, want nil on error", actor)
+		}
+		if created {
+			t.Errorf("created = true, want false on error")
+		}
+		if mock.deleteCalls != 0 {
+			t.Errorf("DeleteActor called %d times, want 0", mock.deleteCalls)
 		}
 	})
 }
