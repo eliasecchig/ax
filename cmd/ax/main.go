@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +39,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"gopkg.in/yaml.v3"
 )
@@ -487,12 +489,92 @@ func listAll[T any](list func(pageToken string) (page []T, nextPageToken string,
 	}
 }
 
-func runGet(serverURL, atespace string, args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("specify resource to get (e.g. 'ax get tasks' or 'ax get task <name>')")
+// parseGetArgs splits `ax get` arguments into resource, optional name, and
+// output format ("table", "json", or "yaml" for single objects). -o/--output
+// may appear before or after positional arguments, including attached short
+// forms like -ojson or -oyaml.
+func parseGetArgs(args []string) (resource, name, output string, err error) {
+	output = "table"
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-o" || arg == "--output":
+			if i+1 >= len(args) {
+				return "", "", "", fmt.Errorf("%s requires a value (table, json, or yaml)", arg)
+			}
+			output = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "-o="):
+			output = strings.TrimPrefix(arg, "-o=")
+		case strings.HasPrefix(arg, "--output="):
+			output = strings.TrimPrefix(arg, "--output=")
+		case strings.HasPrefix(arg, "-o") && len(arg) > 2:
+			output = strings.TrimPrefix(arg, "-o")
+		case strings.HasPrefix(arg, "-"):
+			return "", "", "", fmt.Errorf("unknown flag %q", arg)
+		default:
+			pos = append(pos, arg)
+		}
 	}
+	output = strings.ToLower(output)
+	if output != "table" && output != "json" && output != "yaml" {
+		return "", "", "", fmt.Errorf("unsupported output format %q (expected table, json, or yaml)", output)
+	}
+	if len(pos) == 0 {
+		return "", "", "", fmt.Errorf("specify resource to get (e.g. 'ax get tasks' or 'ax get task <name>')")
+	}
+	if len(pos) > 2 {
+		return "", "", "", fmt.Errorf("too many arguments: %v (expected resource and optional name)", pos)
+	}
+	resource = strings.ToLower(pos[0])
+	if len(pos) == 2 {
+		name = pos[1]
+	}
+	if output == "yaml" && name == "" {
+		return "", "", "", fmt.Errorf("unsupported output format %q for resource list (expected table or json)", output)
+	}
+	return resource, name, output, nil
+}
 
-	resource := strings.ToLower(args[0])
+var getJSONMarshal = protojson.MarshalOptions{EmitUnpopulated: false}
+
+func writeJSONMessage(w io.Writer, msg proto.Message) error {
+	raw, err := getJSONMarshal.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, raw, "", "  "); err != nil {
+		return err
+	}
+	buf.WriteByte('\n')
+	_, err = w.Write(buf.Bytes())
+	return err
+}
+
+func writeJSONList[T proto.Message](w io.Writer, items []T) error {
+	raw := make([]json.RawMessage, 0, len(items))
+	for _, item := range items {
+		b, err := getJSONMarshal.Marshal(item)
+		if err != nil {
+			return err
+		}
+		raw = append(raw, json.RawMessage(b))
+	}
+	out, err := json.MarshalIndent(raw, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "%s\n", out)
+	return err
+}
+
+func runGet(serverURL, atespace string, args []string) error {
+	resource, name, output, err := parseGetArgs(args)
+	if err != nil {
+		return err
+	}
 
 	client, conn, err := getAXClient(serverURL)
 	if err != nil {
@@ -503,16 +585,23 @@ func runGet(serverURL, atespace string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if (resource == "tasks" || resource == "task") && len(args) == 1 {
+	return getResources(ctx, client, atespace, resource, name, output, os.Stdout)
+}
+
+func getResources(ctx context.Context, client v1alpha1.AXClient, atespace, resource, name, output string, out io.Writer) error {
+	if (resource == "tasks" || resource == "task") && name == "" {
 		tasks, err := listAll(func(pageToken string) ([]*v1alpha1.Task, string, error) {
-			resp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: atespace, PageToken: pageToken})
+			resp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: atespace, PageSize: 1000, PageToken: pageToken})
 			return resp.GetTasks(), resp.GetNextPageToken(), err
 		})
 		if err != nil {
 			return fmt.Errorf("listing tasks: %w", err)
 		}
+		if output == "json" {
+			return writeJSONList(out, tasks)
+		}
 
-		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
+		w := tabwriter.NewWriter(out, 0, 8, 3, ' ', 0)
 		fmt.Fprintln(w, "NAME\tATESPACE\tSTATE\tACTOR\tAGE")
 		for _, t := range tasks {
 			printTaskRow(w, t)
@@ -520,17 +609,19 @@ func runGet(serverURL, atespace string, args []string) error {
 		return w.Flush()
 	}
 
-	if (resource == "task" || resource == "tasks") && len(args) >= 2 {
-		name := args[1]
+	if (resource == "task" || resource == "tasks") && name != "" {
 		task, err := client.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting task %q: %w", name, err)
 		}
+		if output == "json" {
+			return writeJSONMessage(out, task)
+		}
 
-		return yaml.NewEncoder(os.Stdout).Encode(task)
+		return yaml.NewEncoder(out).Encode(task)
 	}
 
-	if (resource == "workspaces" || resource == "workspace") && len(args) == 1 {
+	if (resource == "workspaces" || resource == "workspace") && name == "" {
 		workspaces, err := listAll(func(pageToken string) ([]*v1alpha1.Workspace, string, error) {
 			resp, err := client.ListWorkspaces(ctx, &v1alpha1.ListWorkspacesRequest{Atespace: atespace, PageToken: pageToken})
 			return resp.GetWorkspaces(), resp.GetNextPageToken(), err
@@ -538,8 +629,11 @@ func runGet(serverURL, atespace string, args []string) error {
 		if err != nil {
 			return fmt.Errorf("listing workspaces: %w", err)
 		}
+		if output == "json" {
+			return writeJSONList(out, workspaces)
+		}
 
-		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
+		w := tabwriter.NewWriter(out, 0, 8, 3, ' ', 0)
 		fmt.Fprintln(w, "NAME\tATESPACE\tPHASE\tGIT-REPOS\tMCP-SERVERS")
 		for _, ws := range workspaces {
 			printWorkspaceRow(w, ws)
@@ -547,17 +641,19 @@ func runGet(serverURL, atespace string, args []string) error {
 		return w.Flush()
 	}
 
-	if (resource == "workspace" || resource == "workspaces") && len(args) >= 2 {
-		name := args[1]
+	if (resource == "workspace" || resource == "workspaces") && name != "" {
 		ws, err := client.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting workspace %q: %w", name, err)
 		}
+		if output == "json" {
+			return writeJSONMessage(out, ws)
+		}
 
-		return yaml.NewEncoder(os.Stdout).Encode(ws)
+		return yaml.NewEncoder(out).Encode(ws)
 	}
 
-	if (resource == "gateways" || resource == "gateway") && len(args) == 1 {
+	if (resource == "gateways" || resource == "gateway") && name == "" {
 		gateways, err := listAll(func(pageToken string) ([]*v1alpha1.Gateway, string, error) {
 			resp, err := client.ListGateways(ctx, &v1alpha1.ListGatewaysRequest{Atespace: atespace, PageToken: pageToken})
 			return resp.GetGateways(), resp.GetNextPageToken(), err
@@ -565,22 +661,25 @@ func runGet(serverURL, atespace string, args []string) error {
 		if err != nil {
 			return fmt.Errorf("listing gateways: %w", err)
 		}
+		if output == "json" {
+			return writeJSONList(out, gateways)
+		}
 
-		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
+		w := tabwriter.NewWriter(out, 0, 8, 3, ' ', 0)
 		fmt.Fprintln(w, "NAME\tATESPACE\tEGRESS-RULES")
 		for _, gw := range gateways {
 			ruleCount := "0"
 			if gw.Spec != nil {
 				ruleCount = fmt.Sprintf("%d", len(gw.Spec.Egress))
 			}
-			name := ""
+			gwName := ""
 			gwAtespace := ""
 			if gw.Metadata != nil {
-				name = gw.Metadata.Name
+				gwName = gw.Metadata.Name
 				gwAtespace = gw.Metadata.Atespace
 			}
 			fmt.Fprintf(w, "%s\t%s\t%s\n",
-				name,
+				gwName,
 				gwAtespace,
 				ruleCount,
 			)
@@ -588,17 +687,19 @@ func runGet(serverURL, atespace string, args []string) error {
 		return w.Flush()
 	}
 
-	if (resource == "gateway" || resource == "gateways") && len(args) >= 2 {
-		name := args[1]
+	if (resource == "gateway" || resource == "gateways") && name != "" {
 		gw, err := client.GetGateway(ctx, &v1alpha1.GetGatewayRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting gateway %q: %w", name, err)
 		}
+		if output == "json" {
+			return writeJSONMessage(out, gw)
+		}
 
-		return yaml.NewEncoder(os.Stdout).Encode(gw)
+		return yaml.NewEncoder(out).Encode(gw)
 	}
 
-	if (resource == "models" || resource == "model") && len(args) == 1 {
+	if (resource == "models" || resource == "model") && name == "" {
 		models, err := listAll(func(pageToken string) ([]*v1alpha1.Model, string, error) {
 			resp, err := client.ListModels(ctx, &v1alpha1.ListModelsRequest{Atespace: atespace, PageToken: pageToken})
 			return resp.GetModels(), resp.GetNextPageToken(), err
@@ -606,14 +707,17 @@ func runGet(serverURL, atespace string, args []string) error {
 		if err != nil {
 			return fmt.Errorf("listing models: %w", err)
 		}
+		if output == "json" {
+			return writeJSONList(out, models)
+		}
 
-		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
+		w := tabwriter.NewWriter(out, 0, 8, 3, ' ', 0)
 		fmt.Fprintln(w, "NAME\tATESPACE\tPROVIDER\tMODEL")
 		for _, m := range models {
-			name := ""
+			mName := ""
 			mAtespace := ""
 			if m.Metadata != nil {
-				name = m.Metadata.Name
+				mName = m.Metadata.Name
 				mAtespace = m.Metadata.Atespace
 			}
 			provider := ""
@@ -623,7 +727,7 @@ func runGet(serverURL, atespace string, args []string) error {
 				modelName = m.Spec.Model
 			}
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n",
-				name,
+				mName,
 				mAtespace,
 				provider,
 				modelName,
@@ -632,14 +736,16 @@ func runGet(serverURL, atespace string, args []string) error {
 		return w.Flush()
 	}
 
-	if (resource == "model" || resource == "models") && len(args) >= 2 {
-		name := args[1]
+	if (resource == "model" || resource == "models") && name != "" {
 		m, err := client.GetModel(ctx, &v1alpha1.GetModelRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting model %q: %w", name, err)
 		}
+		if output == "json" {
+			return writeJSONMessage(out, m)
+		}
 
-		return yaml.NewEncoder(os.Stdout).Encode(m)
+		return yaml.NewEncoder(out).Encode(m)
 	}
 
 	return fmt.Errorf("unknown resource %q", resource)
