@@ -44,6 +44,7 @@ func main() {
 		metricsAddr          string
 		storeURL             string
 		substrateEndpoint    string
+		substratePreview     bool
 		substrateAuthority   string
 		substrateTokenFile   string
 		substrateCAFile      string
@@ -57,6 +58,7 @@ func main() {
 	flag.StringVar(&metricsAddr, "metrics-addr", ":9090", "Listen address for Prometheus /metrics; empty disables it")
 	flag.StringVar(&storeURL, "store", "postgres://ax@localhost:5432/ax?sslmode=disable", "PostgreSQL connection URL (env: AX_STORE). libpq variables such as PGPASSWORD fill in what it leaves out")
 	flag.StringVar(&substrateEndpoint, "substrate-endpoint", "api.ate-system.svc.cluster.local:443", "Agent Substrate Control API endpoint")
+	flag.BoolVar(&substratePreview, "substrate-preview", false, "Send Ate-Preview-Allowed: true on Substrate Control API calls (env: AX_SUBSTRATE_PREVIEW)")
 	flag.StringVar(&substrateAuthority, "substrate-authority", "api.ate-system.svc", "Authority / TLS ServerName for Substrate endpoint")
 	flag.StringVar(&substrateTokenFile, "substrate-token-file", "", "Path to bearer token file for Substrate auth")
 	flag.StringVar(&substrateCAFile, "substrate-ca-file", "", "Path to CA PEM file for Substrate TLS")
@@ -68,6 +70,14 @@ func main() {
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
 		listenAddr = envAddr
+	}
+	if envPreview := os.Getenv("AX_SUBSTRATE_PREVIEW"); envPreview != "" {
+		parsed, err := strconv.ParseBool(envPreview)
+		if err != nil {
+			slog.Error("invalid AX_SUBSTRATE_PREVIEW", "value", envPreview, "error", err)
+			os.Exit(1)
+		}
+		substratePreview = parsed
 	}
 	// TODO: Reject or warn on passwords embedded in the store URL. They end up
 	// in process args and pod specs; credentials should come from PGPASSWORD,
@@ -122,12 +132,13 @@ func main() {
 	defer backend.Close()
 
 	subClient, err := substrate.NewClientWithOptions(substrate.ClientOptions{
-		Target:      substrateEndpoint,
-		Authority:   substrateAuthority,
-		TokenFile:   substrateTokenFile,
-		CAFile:      substrateCAFile,
-		InsecureTLS: substrateInsecureTLS,
-		Plaintext:   substratePlaintext,
+		Target:         substrateEndpoint,
+		Authority:      substrateAuthority,
+		TokenFile:      substrateTokenFile,
+		CAFile:         substrateCAFile,
+		InsecureTLS:    substrateInsecureTLS,
+		Plaintext:      substratePlaintext,
+		PreviewAllowed: substratePreview,
 	}, grpc.WithStatsHandler(telemetry.ClientStatsHandler()))
 	if err != nil {
 		slog.Error("initializing substrate client", "error", err)
