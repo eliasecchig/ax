@@ -35,17 +35,23 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
+// PreviewAllowedHeader is the gRPC metadata key with which a client opts into
+// Substrate Control API preview features.
+const PreviewAllowedHeader = "Ate-Preview-Allowed"
+
 // ClientOptions configures connection to the Substrate Control API server.
 type ClientOptions struct {
-	Target      string
-	Authority   string
-	TokenFile   string
-	CAFile      string
-	InsecureTLS bool
-	Plaintext   bool
+	Target         string
+	Authority      string
+	TokenFile      string
+	CAFile         string
+	InsecureTLS    bool
+	Plaintext      bool
+	PreviewAllowed bool
 }
 
 type tokenAuth struct {
@@ -67,6 +73,14 @@ func (t tokenAuth) GetRequestMetadata(ctx context.Context, uri ...string) (map[s
 
 func (t tokenAuth) RequireTransportSecurity() bool {
 	return false
+}
+
+func previewUnaryInterceptor(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	return invoker(metadata.AppendToOutgoingContext(ctx, PreviewAllowedHeader, "true"), method, req, reply, cc, opts...)
+}
+
+func previewStreamInterceptor(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	return streamer(metadata.AppendToOutgoingContext(ctx, PreviewAllowedHeader, "true"), desc, cc, method, opts...)
 }
 
 // Client wraps the Substrate Control API client.
@@ -141,6 +155,12 @@ func NewClientWithOptions(opts ClientOptions, extraDialOpts ...grpc.DialOption) 
 
 	if opts.TokenFile != "" {
 		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(tokenAuth{tokenFile: opts.TokenFile}))
+	}
+	if opts.PreviewAllowed {
+		dialOpts = append(dialOpts,
+			grpc.WithChainUnaryInterceptor(previewUnaryInterceptor),
+			grpc.WithChainStreamInterceptor(previewStreamInterceptor),
+		)
 	}
 
 	conn, err := grpc.NewClient(opts.Target, dialOpts...)
