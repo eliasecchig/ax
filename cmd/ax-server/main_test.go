@@ -21,16 +21,20 @@ import (
 
 func TestValidateRunnerVolumeImage(t *testing.T) {
 	for _, tt := range []struct {
-		image   string
-		wantErr bool
+		image                 string
+		externalTemplatesOnly bool
+		wantErr               bool
 	}{
-		{image: "", wantErr: true},
+		{image: "", externalTemplatesOnly: false, wantErr: true},
+		{image: "", externalTemplatesOnly: true, wantErr: false},
 		{image: "ghcr.io/google/ax/ax-runner-volume@sha256:" + strings.Repeat("a", 64)},
+		{image: "ghcr.io/google/ax/ax-runner-volume@sha256:" + strings.Repeat("a", 64), externalTemplatesOnly: true},
 		{image: "ghcr.io/google/ax/ax-runner-volume:latest", wantErr: true},
+		{image: "ghcr.io/google/ax/ax-runner-volume:latest", externalTemplatesOnly: true, wantErr: true},
 		{image: "ghcr.io/google/ax/ax-runner-volume", wantErr: true},
 	} {
-		if err := validateRunnerVolumeImage(tt.image); (err != nil) != tt.wantErr {
-			t.Errorf("validateRunnerVolumeImage(%q) = %v, want error: %v", tt.image, err, tt.wantErr)
+		if err := validateRunnerVolumeImage(tt.image, tt.externalTemplatesOnly); (err != nil) != tt.wantErr {
+			t.Errorf("validateRunnerVolumeImage(%q, %v) = %v, want error: %v", tt.image, tt.externalTemplatesOnly, err, tt.wantErr)
 		}
 	}
 }

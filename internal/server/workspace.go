@@ -72,6 +72,9 @@ func (s *Server) CreateWorkspace(ctx context.Context, req *v1alpha1.CreateWorksp
 	if errs := apivalidation.ValidateCreateWorkspaceRequest(ctx, req); len(errs) > 0 {
 		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
 	}
+	if s.taskManager.ExternalTemplatesOnly && hasNonEmptyProfile(req.GetWorkspace().GetSpec().GetProfile()) {
+		return nil, status.Error(codes.FailedPrecondition, "workspaces with spec.profile require ax-runner and are not supported in external-templates-only mode")
+	}
 	prewarmEnabled := s.workspaces.PrewarmEnabled()
 
 	ws := req.Workspace
@@ -90,6 +93,16 @@ func (s *Server) CreateWorkspace(ctx context.Context, req *v1alpha1.CreateWorksp
 		return ws, err
 	}
 	return s.prepareWorkspace(ctx, ws, setupGateway)
+}
+
+func hasNonEmptyProfile(p *v1alpha1.Profile) bool {
+	if p == nil {
+		return false
+	}
+	return p.GetAteTemplate().GetName() != "" ||
+		p.GetImage() != "" ||
+		p.GetResources().GetLimits().GetCpu() != "" ||
+		p.GetResources().GetLimits().GetMemory() != ""
 }
 
 func (s *Server) lookupSetupGateway(ctx context.Context, atespace string, spec *v1alpha1.WorkspaceSpec) (*v1alpha1.Gateway, error) {

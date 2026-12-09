@@ -52,6 +52,7 @@ func main() {
 		routerURL            string
 		runnerVolumeImage    string
 	)
+	var externalTemplatesOnly bool
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
 	flag.StringVar(&metricsAddr, "metrics-addr", ":9090", "Listen address for Prometheus /metrics; empty disables it")
@@ -64,6 +65,7 @@ func main() {
 	flag.BoolVar(&substratePlaintext, "substrate-plaintext", false, "Use insecure plaintext gRPC connection to Substrate")
 	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
+	flag.BoolVar(&externalTemplatesOnly, "external-templates-only", false, "Require user-supplied ActorTemplates (spec.profile.ateTemplate.name) and skip ax-runner volume and readiness checks (env: AX_EXTERNAL_TEMPLATES_ONLY)")
 	flag.Parse()
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
@@ -78,11 +80,19 @@ func main() {
 	if envImage := os.Getenv("AX_RUNNER_VOLUME_IMAGE"); envImage != "" {
 		runnerVolumeImage = envImage
 	}
+	if envExternal := os.Getenv("AX_EXTERNAL_TEMPLATES_ONLY"); envExternal != "" {
+		parsed, err := strconv.ParseBool(envExternal)
+		if err != nil {
+			slog.Error("invalid AX_EXTERNAL_TEMPLATES_ONLY", "value", envExternal, "error", err)
+			os.Exit(1)
+		}
+		externalTemplatesOnly = parsed
+	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	slog.SetDefault(logger)
 
-	if err := validateRunnerVolumeImage(runnerVolumeImage); err != nil {
+	if err := validateRunnerVolumeImage(runnerVolumeImage, externalTemplatesOnly); err != nil {
 		slog.Error("invalid runner volume image", "error", err)
 		os.Exit(1)
 	}
@@ -139,6 +149,7 @@ func main() {
 	manager.RunnerVolumeImage = runnerVolumeImage
 	manager.RouterURL = routerURL
 	manager.GatewayStore = backend
+	manager.ExternalTemplatesOnly = externalTemplatesOnly
 	workspaces := controller.NewWorkspaceManager(subClient, controller.WorkspaceManagerOptions{
 		Locker:      backend,
 		Store:       backend,
@@ -195,9 +206,12 @@ func main() {
 }
 
 // validateRunnerVolumeImage checks that the runner volume image is pinned by
-// digest, which Substrate requires of image volumes, so it cannot be empty.
-// Failing at startup beats failing every task's template creation later.
-func validateRunnerVolumeImage(image string) error {
+// digest, which Substrate requires of image volumes. In external-templates-only
+// mode AX never provisions templates, so an empty image is allowed.
+func validateRunnerVolumeImage(image string, externalTemplatesOnly bool) error {
+	if externalTemplatesOnly && image == "" {
+		return nil
+	}
 	if _, err := name.NewDigest(image); err != nil {
 		return fmt.Errorf("%q must be pinned by digest (name@sha256:...): %w", image, err)
 	}

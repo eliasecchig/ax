@@ -90,6 +90,11 @@ type TaskManager struct {
 	// GatewayStore resolves Workspace.spec.setup.gateway if a task profile
 	// override triggers a lazy Workspace snapshot build during CreateTask.
 	GatewayStore GatewayStore
+
+	// ExternalTemplatesOnly restricts tasks to user-supplied ActorTemplates
+	// (spec.profile.ateTemplate.name) and skips ax-runner push and readiness
+	// checks on Resume.
+	ExternalTemplatesOnly bool
 }
 
 // NewTaskManager creates a new TaskManager.
@@ -157,6 +162,10 @@ func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alph
 	now := time.Now()
 
 	effective := EffectiveProfile(ws.GetSpec().GetProfile(), task.Spec.GetProfile())
+
+	if m.ExternalTemplatesOnly && effective.GetAteTemplate().GetName() == "" {
+		return fmt.Errorf("external templates only mode requires spec.profile.ateTemplate.name")
+	}
 
 	// Resource limits are enforced by the template, so they are checked here as
 	// well as at apply time: a task must never run without limits it asked for.
@@ -324,6 +333,22 @@ func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alp
 	_, workerIP, err := m.client.ResumeActor(ctx, atespace, actorName)
 	if err != nil {
 		return fmt.Errorf("resuming actor: %w", err)
+	}
+
+	if m.ExternalTemplatesOnly {
+		if task.Status == nil {
+			task.Status = &v1alpha1.TaskStatus{}
+		}
+		if !conditionTrue(task, v1alpha1.ConditionWorkspaceReady) {
+			setCondition(task, v1alpha1.ConditionWorkspaceReady, "True", v1alpha1.ReasonSetupComplete, fmt.Sprintf("Actor resumed at %s", workerIP), time.Now())
+		}
+		slog.Info("task successfully resumed",
+			"name", task.Metadata.Name,
+			"actor", actorName,
+			"workerIP", workerIP,
+			"workspaceReady", true,
+		)
+		return nil
 	}
 
 	// The actor runs from a template shared by every task with its profile, so
