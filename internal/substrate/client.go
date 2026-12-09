@@ -436,12 +436,15 @@ func (c *Client) EnsureActorTemplateWithImage(ctx context.Context, baseAtespace,
 
 // EnsureActor creates an Actor in the specified atespace deriving from an ActorTemplate.
 func (c *Client) EnsureActor(ctx context.Context, atespace, actorName, templateAtespace, templateName string) (*ateapipb.Actor, error) {
-	return c.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, "")
+	actor, _, err := c.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, "")
+	return actor, err
 }
 
 // EnsureActorFromTag creates an Actor in atespace deriving from an ActorTemplate,
-// seeded from sourceTagName (a Workspace snapshot Tag) when non-empty.
-func (c *Client) EnsureActorFromTag(ctx context.Context, atespace, actorName, templateAtespace, templateName, sourceTagName string) (*ateapipb.Actor, error) {
+// seeded from sourceTagName (a Workspace snapshot Tag) when non-empty. It also
+// reports whether this call created the actor (true) or adopted a pre-existing
+// one (false).
+func (c *Client) EnsureActorFromTag(ctx context.Context, atespace, actorName, templateAtespace, templateName, sourceTagName string) (*ateapipb.Actor, bool, error) {
 	actorSpec := &ateapipb.Actor{
 		Metadata:      &ateapipb.ResourceMetadata{Atespace: atespace, Name: actorName},
 		ActorTemplate: &ateapipb.ObjectRef{Atespace: templateAtespace, Name: templateName},
@@ -455,17 +458,17 @@ func (c *Client) EnsureActorFromTag(ctx context.Context, atespace, actorName, te
 		return c.control.CreateActor(ctx, req)
 	})
 	if err == nil {
-		return actor, nil
+		return actor, true, nil
 	}
 	if status.Code(err) == codes.AlreadyExists {
 		return c.resolveExistingActor(ctx, req, atespace, actorName)
 	}
-	return nil, fmt.Errorf("creating actor %s/%s: %w", atespace, actorName, err)
+	return nil, false, fmt.Errorf("creating actor %s/%s: %w", atespace, actorName, err)
 }
 
 // resolveExistingActor handles AlreadyExists when EnsureActor/EnsureActorFromTag
 // is called for an actor that an earlier attempt left on Substrate.
-func (c *Client) resolveExistingActor(ctx context.Context, req *ateapipb.CreateActorRequest, atespace, actorName string) (*ateapipb.Actor, error) {
+func (c *Client) resolveExistingActor(ctx context.Context, req *ateapipb.CreateActorRequest, atespace, actorName string) (*ateapipb.Actor, bool, error) {
 	existing, err := c.GetActor(ctx, atespace, actorName)
 	if status.Code(err) == codes.NotFound {
 		// Previous deleting actor finished removal right after CreateActor returned AlreadyExists.
@@ -473,46 +476,38 @@ func (c *Client) resolveExistingActor(ctx context.Context, req *ateapipb.CreateA
 			return c.control.CreateActor(ctx, req)
 		})
 		if createErr != nil {
-			return nil, fmt.Errorf("creating actor %s/%s: %w", atespace, actorName, createErr)
+			return nil, false, fmt.Errorf("creating actor %s/%s: %w", atespace, actorName, createErr)
 		}
-		return actor, nil
+		return actor, true, nil
 	}
 	if err != nil || existing == nil {
-		return existing, err
+		return existing, false, err
 	}
 	switch existing.GetStatus().GetState() {
 	case ateapipb.ActorState_ACTOR_STATE_CRASHED:
-		return c.recoverCrashedActor(ctx, req, atespace, actorName)
+		return c.recoverCrashedActor(ctx, atespace, actorName)
 	case ateapipb.ActorState_ACTOR_STATE_DELETING:
 		return c.recreateDeletingActor(ctx, req, atespace, actorName)
 	default:
-		return existing, nil
+		return existing, false, nil
 	}
 }
 
 // recoverCrashedActor rolls a crashed actor back to its last snapshot via
 // RevertActor so the workspace volume survives the crash. If RevertActor fails
-// (for example when the actor crashed before taking any snapshot), it deletes
-// and recreates the actor from scratch.
-func (c *Client) recoverCrashedActor(ctx context.Context, req *ateapipb.CreateActorRequest, atespace, actorName string) (*ateapipb.Actor, error) {
+// (for example when the actor crashed before taking any snapshot), it returns
+// FailedPrecondition instead of deleting and recreating the actor so a
+// pre-existing actor's workspace is never destroyed.
+func (c *Client) recoverCrashedActor(ctx context.Context, atespace, actorName string) (*ateapipb.Actor, bool, error) {
 	// Revert to the last snapshot so the workspace survives the crash.
 	reverted, revertErr := c.RevertActor(ctx, atespace, actorName)
 	if revertErr == nil {
 		slog.Warn("existing actor is crashed, reverted to its last snapshot", "actor", actorName)
-		return reverted, nil
+		return reverted, false, nil
 	}
 
-	slog.Warn("existing actor is crashed and could not be reverted, deleting and recreating", "actor", actorName, "error", revertErr)
-	if err := c.DeleteActor(ctx, atespace, actorName); err != nil {
-		return nil, err
-	}
-	actor, err := callWithRetry(ctx, func() (*ateapipb.Actor, error) {
-		return c.control.CreateActor(ctx, req)
-	})
-	if err != nil {
-		return nil, fmt.Errorf("recreating actor %s/%s after crash: %w", atespace, actorName, err)
-	}
-	return actor, nil
+	slog.Warn("existing actor is crashed and could not be reverted, preserving actor", "actor", actorName, "error", revertErr)
+	return nil, false, status.Errorf(codes.FailedPrecondition, "existing actor %s/%s is crashed and could not be reverted: %v", atespace, actorName, revertErr)
 }
 
 // RevertActor rolls the actor back to its last snapshot.
@@ -530,25 +525,25 @@ func (c *Client) RevertActor(ctx context.Context, atespace, actorName string) (*
 
 // recreateDeletingActor waits briefly for a previous actor of the same name to
 // finish deleting before recreating it.
-func (c *Client) recreateDeletingActor(ctx context.Context, req *ateapipb.CreateActorRequest, atespace, actorName string) (*ateapipb.Actor, error) {
+func (c *Client) recreateDeletingActor(ctx context.Context, req *ateapipb.CreateActorRequest, atespace, actorName string) (*ateapipb.Actor, bool, error) {
 	// Wait briefly for previous actor deletion to finalize before recreating.
 	for i := 0; i < actorDeletingWaitAttempts; i++ {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		case <-time.After(actorDeletingWaitInterval):
 		}
 		actor, err := callWithRetry(ctx, func() (*ateapipb.Actor, error) {
 			return c.control.CreateActor(ctx, req)
 		})
 		if err == nil {
-			return actor, nil
+			return actor, true, nil
 		}
 		if status.Code(err) != codes.AlreadyExists {
-			return nil, fmt.Errorf("creating actor %s/%s: %w", atespace, actorName, err)
+			return nil, false, fmt.Errorf("creating actor %s/%s: %w", atespace, actorName, err)
 		}
 	}
-	return nil, fmt.Errorf("actor %s/%s is still deleting; please retry", atespace, actorName)
+	return nil, false, fmt.Errorf("actor %s/%s is still deleting; please retry", atespace, actorName)
 }
 
 // ResumeActor resumes the specified actor onto a worker and returns the worker details.
