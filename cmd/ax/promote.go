@@ -148,7 +148,7 @@ func runPromote(serverURL, atespace string, args []string) error {
 	defer targetConn.Close()
 
 	// Room for setting up the workspace and for resuming the task.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*lifecycleRPCTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*lifecycleTimeout())
 	defer cancel()
 
 	// A step is one resource and what promoting does to it, on the target
